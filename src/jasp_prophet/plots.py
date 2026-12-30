@@ -18,7 +18,7 @@ import numpy as np
 import polars as pl
 
 from jasp.time import epoch_to_datetime_utc, format_timestamps_iso_utc
-from jasp_stats import bw_nrd0
+from jasp_graphs import fft_gaussian_kde
 
 from ._prophet_engine import UNIT_TO_DAYS
 
@@ -65,7 +65,7 @@ def _seasonality_axis_spec(period_raw: float, unit: str) -> tuple[str, str]:
 
 
 def _fft_gaussian_kde(values: np.ndarray, n_grid: int = 256, cut: float = 3.0) -> tuple[np.ndarray, np.ndarray]:
-    """Fast O(N + M log M) Gaussian KDE matching R `stats::density.default` (`bw.nrd0`)."""
+    """Binned FFT Gaussian KDE delegating to `jasp_graphs.fft_gaussian_kde` with degenerate guards."""
     arr = np.asarray(values, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
     n = len(arr)
@@ -81,40 +81,8 @@ def _fft_gaussian_kde(values: np.ndarray, n_grid: int = 256, cut: float = 3.0) -
         yg /= max(1e-12, float(np.trapezoid(yg, xg)))
         return xg, yg
 
-    bw = float(bw_nrd0(arr))
-    if not math.isfinite(bw) or bw <= 0.0:
-        bw = max(1e-6, float(np.std(arr, ddof=1)) * (n ** (-0.2)))
-
-    mu = float(np.mean(arr))
-    d = arr - mu
-    scale = max(float(np.max(np.abs(d))), bw, 1e-12)
-    u = d / scale
-    bw_u = bw / scale
-
-    lo = float(np.min(u)) - cut * bw_u
-    hi = float(np.max(u)) + cut * bw_u
-    if hi <= lo:
-        hi = lo + 1.0
-
-    m = 1
-    while m < n_grid:
-        m <<= 1
-    step = (hi - lo) / (m - 1)
-    pos = (u - lo) / step
-    idx_lo = np.floor(pos).astype(np.int64)
-    frac = pos - idx_lo
-    weights = np.zeros(2 * m, dtype=np.float64)
-    valid_lo = (idx_lo >= 0) & (idx_lo < m)
-    valid_hi = (idx_lo + 1 >= 0) & (idx_lo + 1 < m)
-    np.add.at(weights, idx_lo[valid_lo], (1.0 - frac[valid_lo]) / n)
-    np.add.at(weights, idx_lo[valid_hi] + 1, frac[valid_hi] / n)
-
-    kords = np.fft.fftfreq(2 * m, d=step)
-    kernel_ft = np.exp(-2.0 * (math.pi * bw_u * kords) ** 2)
-    y_full = np.fft.ifft(np.fft.fft(weights) * kernel_ft).real / step
-    y_grid = np.maximum(0.0, y_full[:m]) / scale
-    x_grid = mu + np.linspace(lo, hi, m) * scale
-    return x_grid, y_grid
+    xg, yg, _ = fft_gaussian_kde(arr, n_grid=n_grid, cut=cut)
+    return xg, yg
 
 
 # ── 1. History Plot ──────────────────────────────────────────────────────────

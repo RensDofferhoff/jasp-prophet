@@ -434,6 +434,7 @@ def fit_prophet_step(
         interval_width=0.80,
         uncertainty_samples=0,
         seed=seed,
+        check_cancelled=jasp.check_cancelled,
     )
 
 
@@ -526,6 +527,7 @@ def predict_prophet_step(
         regressor_values=fut_regs,
         compute_uncertainty=(eff_unc > 0),
         seed=seed,
+        check_cancelled=jasp.check_cancelled,
     )
 
 
@@ -571,6 +573,7 @@ def predict_seasonality_step(
         regressor_values=zero_regs,
         compute_uncertainty=(eff_unc > 0),
         seed=seed,
+        check_cancelled=jasp.check_cancelled,
     )
     vals = pred[seas_name]
     lo = pred.get(f"{seas_name}_lower", vals)
@@ -601,6 +604,7 @@ def cross_validation_step(
         period=float(period),
         initial=float(initial),
         seed=seed,
+        check_cancelled=jasp.check_cancelled,
     )
 
 
