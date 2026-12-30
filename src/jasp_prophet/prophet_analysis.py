@@ -18,9 +18,14 @@ from typing import Any, Literal
 
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
 import jasp
+from jasp.time import (
+    format_timestamps_display,
+    parse_single_timestamp,
+    parse_timestamp_series,
+)
 
 from ._prophet_engine import (
     UNIT_TO_DAYS,
@@ -29,11 +34,8 @@ from ._prophet_engine import (
     SeasonalityConfig,
     cross_validation,
     fit_prophet,
-    format_timestamps_display,
     make_period_steps,
     make_range_sequence,
-    parse_single_timestamp,
-    parse_timestamp_series,
     performance_metrics,
     predict_prophet,
     summarize_mcmc_parameter,
@@ -56,130 +58,6 @@ _PROPHET_CITATION = (
 _R_VALID_NAME_RE = re.compile(r"^(?:[A-Za-z]|\.(?![0-9]))[A-Za-z0-9._]*$")
 
 
-# ── QML Wire Unwrapping Helpers ──────────────────────────────────────────────
-
-
-def _unwrap_jasp_float(val: Any) -> Any:
-    if isinstance(val, dict):
-        if "$jaspFloat" in val and len(val) == 1:
-            tag = str(val["$jaspFloat"]).strip().lower()
-            if tag in ("inf", "+inf", "infinity", "+infinity"):
-                return math.inf
-            if tag in ("-inf", "-infinity"):
-                return -math.inf
-            if tag in ("nan", "na"):
-                return math.nan
-            try:
-                return float(val["$jaspFloat"])
-            except (TypeError, ValueError):
-                return math.nan
-        return {k: _unwrap_jasp_float(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [_unwrap_jasp_float(x) for x in val]
-    return val
-
-
-def _unwrap_qml(val: Any) -> Any:
-    v = _unwrap_jasp_float(val)
-    if isinstance(v, dict) and "value" in v and ("types" in v or "optionKey" in v):
-        return _unwrap_jasp_float(v["value"])
-    return v
-
-
-def _unwrap_scalar(val: Any) -> Any:
-    v = _unwrap_qml(val)
-    while isinstance(v, list) and len(v) == 1:
-        v = _unwrap_qml(v[0])
-    if isinstance(v, list) and len(v) == 0:
-        return None
-    return v
-
-
-def _coerce_str(val: Any, default: str = "") -> str:
-    v = _unwrap_scalar(val)
-    if v is None:
-        return default
-    if isinstance(v, list):
-        first = _unwrap_scalar(v[0]) if v else None
-        return str(first) if first is not None else default
-    return str(v)
-
-
-def _coerce_str_list(val: Any) -> list[str]:
-    v = _unwrap_qml(val)
-    if v is None:
-        return []
-    if isinstance(v, str):
-        return [v] if v else []
-    if isinstance(v, (list, tuple)):
-        out: list[str] = []
-        for item in v:
-            u = _unwrap_scalar(item)
-            if isinstance(u, str) and u:
-                out.append(u)
-            elif u is not None and not isinstance(u, (dict, list)):
-                s = str(u)
-                if s:
-                    out.append(s)
-        return out
-    return []
-
-
-def _coerce_bool(val: Any, default: bool = False) -> bool:
-    v = _unwrap_scalar(val)
-    if v is None or v == "":
-        return default
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, (int, float)):
-        return bool(v)
-    if isinstance(v, str):
-        s = v.strip().lower()
-        if s in ("true", "1", "yes"):
-            return True
-        if s in ("false", "0", "no", ""):
-            return False
-    return default
-
-
-def _coerce_float(val: Any, default: float = 0.0) -> float:
-    v = _unwrap_scalar(val)
-    if v is None or v == "":
-        return default
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return default
-
-
-def _coerce_int(val: Any, default: int = 0) -> int:
-    v = _unwrap_scalar(val)
-    if v is None or v == "":
-        return default
-    try:
-        f = float(v)
-        return int(round(f)) if math.isfinite(f) else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _normalize_ci(val: Any, default: float = 0.95) -> float:
-    f = _coerce_float(val, default)
-    if not math.isfinite(f) or f <= 0.0:
-        return default
-    if 1.0 < f < 100.0:
-        f = f / 100.0
-    if f >= 1.0:
-        return default
-    return f
-
-
-def _safe_slug(prefix: str, text: str, idx: int = 0) -> str:
-    decoded = jasp.decode(jasp.slug_node_id(text))
-    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", decoded).strip("_")
-    return f"{prefix}_{idx}_{cleaned}" if cleaned else f"{prefix}_{idx}"
-
-
 def _is_valid_seasonality_name(name: str) -> bool:
     """Validate seasonality name matching R `make.names(name, allow_ = TRUE) == name`."""
     if name == "":
@@ -198,320 +76,179 @@ def _fn(fn_id: str, text: str) -> jasp.Footnote:
 # ── Pydantic Options Models (1:1 Parity with Prophet.qml) ────────────────────
 
 
-class AssignedCovariateItem(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    variable: str = ""
-    prior_sigma: float = Field(default=10.0, alias="priorSigma")
-    standardize: bool = True
+class AssignedCovariateItem(jasp.OptionsModel):
+    variable: jasp.QmlVar = ""
+    prior_sigma: jasp.QmlFloat = 10.0
+    standardize: jasp.QmlBool = True
     mode: Literal["additive", "multiplicative"] = "additive"
 
     @model_validator(mode="before")
     @classmethod
-    def _unwrap(cls, data: Any) -> Any:
+    def _from_str_or_value(cls, data: Any) -> Any:
         if isinstance(data, str):
             return {"variable": data}
-        if not isinstance(data, dict):
-            return data
-        out = dict(data)
-        if "variable" in out:
-            out["variable"] = _coerce_str(out["variable"])
-        elif "value" in out:
-            out["variable"] = _coerce_str(out["value"])
-        if "priorSigma" in out:
-            out["priorSigma"] = _coerce_float(out["priorSigma"], 10.0)
-        if "prior_sigma" in out:
-            out["prior_sigma"] = _coerce_float(out["prior_sigma"], 10.0)
-        if "standardize" in out:
-            out["standardize"] = _coerce_bool(out["standardize"], True)
-        if "mode" in out:
-            m = _coerce_str(out["mode"], "additive").lower()
-            out["mode"] = "multiplicative" if m == "multiplicative" else "additive"
-        return out
+        if isinstance(data, dict) and "variable" not in data and "value" in data:
+            return {**data, "variable": data["value"]}
+        return data
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _v_mode(cls, v: Any) -> str:
+        m = jasp.qml.coerce_single_str(v, "additive").lower()
+        return "multiplicative" if m == "multiplicative" else "additive"
 
 
-class SeasonalityItem(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    name: str = ""
-    period: float = 1.0
+class SeasonalityItem(jasp.OptionsModel):
+    name: jasp.QmlStr = ""
+    period: jasp.QmlFloat = 1.0
     unit: Literal["secs", "mins", "hours", "days", "weeks", "years"] = "secs"
-    prior_sigma: float = Field(default=10.0, alias="priorSigma")
-    fourier_order: int = Field(default=7, alias="fourierOrder")
+    prior_sigma: jasp.QmlFloat = 10.0
+    fourier_order: jasp.QmlInt = Field(default=7, ge=1)
     mode: Literal["additive", "multiplicative"] = "additive"
 
-    @model_validator(mode="before")
+    @field_validator("unit", mode="before")
     @classmethod
-    def _unwrap(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = dict(data)
-        if "name" in out:
-            out["name"] = _coerce_str(out["name"])
-        if "period" in out:
-            out["period"] = _coerce_float(out["period"], 1.0)
-        if "unit" in out:
-            u = _coerce_str(out["unit"], "secs")
-            out["unit"] = u if u in UNIT_TO_DAYS else "days"
-        if "priorSigma" in out:
-            out["priorSigma"] = _coerce_float(out["priorSigma"], 10.0)
-        if "prior_sigma" in out:
-            out["prior_sigma"] = _coerce_float(out["prior_sigma"], 10.0)
-        if "fourierOrder" in out:
-            out["fourierOrder"] = max(1, _coerce_int(out["fourierOrder"], 7))
-        if "fourier_order" in out:
-            out["fourier_order"] = max(1, _coerce_int(out["fourier_order"], 7))
-        if "mode" in out:
-            m = _coerce_str(out["mode"], "additive").lower()
-            out["mode"] = "multiplicative" if m == "multiplicative" else "additive"
-        return out
+    def _v_unit(cls, v: Any) -> str:
+        u = jasp.qml.coerce_single_str(v, "secs")
+        return u if u in UNIT_TO_DAYS else "days"
+
+    @field_validator("fourier_order", mode="before")
+    @classmethod
+    def _v_order(cls, v: Any) -> int:
+        return max(1, jasp.qml.coerce_int(v, 7))
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _v_mode(cls, v: Any) -> str:
+        m = jasp.qml.coerce_single_str(v, "additive").lower()
+        return "multiplicative" if m == "multiplicative" else "additive"
 
 
-class CovariatePlotItem(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    variable: str = ""
+class CovariatePlotItem(jasp.OptionsModel):
+    variable: jasp.QmlVar = ""
     plot_type: Literal["points", "line", "both"] = Field(default="both", alias="covariatePlotsType")
 
     @model_validator(mode="before")
     @classmethod
-    def _unwrap(cls, data: Any) -> Any:
+    def _from_str_or_value(cls, data: Any) -> Any:
         if isinstance(data, str):
             return {"variable": data, "covariatePlotsType": "both"}
-        if not isinstance(data, dict):
-            return data
-        out = dict(data)
-        if "variable" in out:
-            out["variable"] = _coerce_str(out["variable"])
-        elif "value" in out:
-            out["variable"] = _coerce_str(out["value"])
-        if "covariatePlotsType" in out:
-            pt = _coerce_str(out["covariatePlotsType"], "both").lower()
-            out["covariatePlotsType"] = pt if pt in ("points", "line", "both") else "both"
-        if "plot_type" in out:
-            pt = _coerce_str(out["plot_type"], "both").lower()
-            out["plot_type"] = pt if pt in ("points", "line", "both") else "both"
-        return out
+        if isinstance(data, dict) and "variable" not in data and "value" in data:
+            return {**data, "variable": data["value"]}
+        return data
+
+    @field_validator("plot_type", mode="before")
+    @classmethod
+    def _v_plot_type(cls, v: Any) -> str:
+        pt = jasp.qml.coerce_single_str(v, "both").lower()
+        return pt if pt in ("points", "line", "both") else "both"
 
 
-class ProphetOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
+class ProphetOptions(jasp.OptionsModel):
     # Variable assignments
-    dependent: str = ""
-    time: str = ""
-    changepoints: str = ""
-    carrying_capacity: str = Field(default="", alias="carryingCapacity")
-    minimum: str = ""
-    covariates: list[str] = Field(default_factory=list)
-    history_indicator: str = Field(default="", alias="historyIndicator")
+    dependent: jasp.QmlVar = ""
+    time: jasp.QmlVar = ""
+    changepoints: jasp.QmlVar = ""
+    carrying_capacity: jasp.QmlVar = ""
+    minimum: jasp.QmlVar = ""
+    covariates: jasp.QmlVars = Field(default_factory=list)
+    history_indicator: jasp.QmlVar = ""
 
     # History plot
-    history_plot: bool = Field(default=False, alias="historyPlot")
-    history_plot_type: Literal["points", "line", "both"] = Field(default="points", alias="historyPlotType")
-    history_plot_range: bool = Field(default=False, alias="historyPlotRange")
-    history_plot_start: str = Field(default="", alias="historyPlotStart")
-    history_plot_end: str = Field(default="", alias="historyPlotEnd")
+    history_plot: jasp.QmlBool = False
+    history_plot_type: Literal["points", "line", "both"] = "points"
+    history_plot_range: jasp.QmlBool = False
+    history_plot_start: jasp.QmlStr = ""
+    history_plot_end: jasp.QmlStr = ""
 
     # Growth
     growth: Literal["linear", "logistic"] = "linear"
-    logistic_growth_carrying_capacity: float = Field(default=0.0, alias="logisticGrowthCarryingCapacity")
-    logistic_growth_saturating_min: float = Field(default=0.0, alias="logisticGrowthSaturatingMin")
+    logistic_growth_carrying_capacity: jasp.QmlFloat = 0.0
+    logistic_growth_saturating_min: jasp.QmlFloat = 0.0
 
     # Model: automatic changepoints, estimation, uncertainty
-    max_changepoints: int = Field(default=25, ge=0, alias="maxChangepoints")
-    changepoint_range: float = Field(default=0.8, ge=0.0, le=1.0, alias="changepointRange")
-    changepoint_prior_scale: float = Field(default=0.05, ge=0.0, alias="changepointPriorScale")
+    max_changepoints: jasp.QmlInt = Field(default=25, ge=0)
+    changepoint_range: jasp.QmlFloat = Field(default=0.8, ge=0.0, le=1.0)
+    changepoint_prior_scale: jasp.QmlFloat = Field(default=0.05, ge=0.0)
     estimation: Literal["map", "mcmc"] = "mcmc"
-    mcmc_samples: int = Field(default=1000, ge=1, alias="mcmcSamples")
-    prediction_interval_level: float = Field(default=0.80, gt=0.0, lt=1.0, alias="predictionIntervalLevel")
-    prediction_interval_samples: int = Field(default=1000, ge=0, alias="predictionIntervalSamples")
-    ci_level: float = Field(default=0.95, gt=0.0, lt=1.0, alias="ciLevel")
+    mcmc_samples: jasp.QmlInt = Field(default=1000, ge=1)
+    prediction_interval_level: jasp.QmlCI = Field(default=0.80, gt=0.0, lt=1.0)
+    prediction_interval_samples: jasp.QmlInt = Field(default=1000, ge=0)
+    ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
 
     # Covariates & Seasonalities lists
-    assigned_covariates: list[AssignedCovariateItem] = Field(default_factory=list, alias="assignedCovariates")
+    assigned_covariates: list[AssignedCovariateItem] = Field(default_factory=list)
     seasonalities: list[SeasonalityItem] = Field(default_factory=list)
 
     # Prediction
-    prediction_type: Literal["periodicalPrediction", "nonperiodicalPrediction"] = Field(
-        default="periodicalPrediction", alias="predictionType"
-    )
-    periodical_prediction_number: int = Field(default=0, ge=0, alias="periodicalPredictionNumber")
-    periodical_prediction_unit: Literal["secs", "mins", "hours", "days", "weeks", "years"] = Field(
-        default="days", alias="periodicalPredictionUnit"
-    )
-    nonperiodical_prediction_start: str = Field(default="", alias="nonperiodicalPredictionStart")
-    nonperiodical_prediction_end: str = Field(default="", alias="nonperiodicalPredictionEnd")
-    nonperiodical_prediction_unit: Literal["secs", "mins", "hours", "days", "weeks", "years"] = Field(
-        default="days", alias="nonperiodicalPredictionUnit"
-    )
-    save_predictions: bool = Field(default=False, alias="savePredictions")
-    predictions_dataset_title: str = Field(default="", alias="predictionsDatasetTitle")
-    prediction_save_path: str = Field(default="", alias="predictionSavePath")
+    prediction_type: Literal["periodicalPrediction", "nonperiodicalPrediction"] = "periodicalPrediction"
+    periodical_prediction_number: jasp.QmlInt = Field(default=0, ge=0)
+    periodical_prediction_unit: Literal["secs", "mins", "hours", "days", "weeks", "years"] = "days"
+    nonperiodical_prediction_start: jasp.QmlStr = ""
+    nonperiodical_prediction_end: jasp.QmlStr = ""
+    nonperiodical_prediction_unit: Literal["secs", "mins", "hours", "days", "weeks", "years"] = "days"
+    save_predictions: jasp.QmlBool = False
+    predictions_dataset_title: jasp.QmlStr = ""
+    prediction_save_path: jasp.QmlStr = ""
 
     # Evaluation
-    cross_validation: bool = Field(default=False, alias="crossValidation")
-    cross_validation_unit: Literal["secs", "mins", "hours", "days", "weeks"] = Field(
-        default="days", alias="crossValidationUnit"
-    )
-    cross_validation_horizon: int = Field(default=3, ge=1, alias="crossValidationHorizon")
-    cross_validation_period: int = Field(default=1, ge=1, alias="crossValidationPeriod")
-    cross_validation_initial: int = Field(default=9, ge=0, alias="crossValidationInitial")
-    performance_metrics: bool = Field(default=False, alias="performanceMetrics")
-    performance_metrics_mse: bool = Field(default=True, alias="performanceMetricsMse")
-    performance_metrics_rmse: bool = Field(default=False, alias="performanceMetricsRmse")
-    performance_metrics_mape: bool = Field(default=False, alias="performanceMetricsMape")
-    change_point_table: bool = Field(default=False, alias="changePointTable")
+    cross_validation: jasp.QmlBool = False
+    cross_validation_unit: Literal["secs", "mins", "hours", "days", "weeks"] = "days"
+    cross_validation_horizon: jasp.QmlInt = Field(default=3, ge=1)
+    cross_validation_period: jasp.QmlInt = Field(default=1, ge=1)
+    cross_validation_initial: jasp.QmlInt = Field(default=9, ge=0)
+    performance_metrics: jasp.QmlBool = False
+    performance_metrics_mse: jasp.QmlBool = True
+    performance_metrics_rmse: jasp.QmlBool = False
+    performance_metrics_mape: jasp.QmlBool = False
+    change_point_table: jasp.QmlBool = False
 
     # Plots
-    forecast_plot_overall: bool = Field(default=False, alias="forecastPlotOverall")
-    forecast_plot_overall_data_points: bool = Field(default=False, alias="forecastPlotOverallDataPoints")
-    forecast_plot_overall_carrying_capacity: bool = Field(
-        default=False, alias="forecastPlotOverallCarryingCapacity"
-    )
-    forecast_plot_overall_changepoints: bool = Field(default=False, alias="forecastPlotOverallChangepoints")
-    forecast_plot_overall_saturating_minimum: bool = Field(
-        default=False, alias="forecastPlotOverallSaturatingMinimum"
-    )
-    forecast_plot_overall_range: bool = Field(default=False, alias="forecastPlotOverallRange")
-    forecast_plot_overall_start: str = Field(default="", alias="forecastPlotOverallStart")
-    forecast_plot_overall_end: str = Field(default="", alias="forecastPlotOverallEnd")
+    forecast_plot_overall: jasp.QmlBool = False
+    forecast_plot_overall_data_points: jasp.QmlBool = False
+    forecast_plot_overall_carrying_capacity: jasp.QmlBool = False
+    forecast_plot_overall_changepoints: jasp.QmlBool = False
+    forecast_plot_overall_saturating_minimum: jasp.QmlBool = False
+    forecast_plot_overall_range: jasp.QmlBool = False
+    forecast_plot_overall_start: jasp.QmlStr = ""
+    forecast_plot_overall_end: jasp.QmlStr = ""
 
-    forecast_plot_trend: bool = Field(default=False, alias="forecastPlotTrend")
-    forecast_plot_trend_changepoints: bool = Field(default=False, alias="forecastPlotTrendChangepoints")
-    forecast_plot_trend_range: bool = Field(default=False, alias="forecastPlotTrendRange")
-    forecast_plot_trend_start: str = Field(default="", alias="forecastPlotTrendStart")
-    forecast_plot_trend_end: str = Field(default="", alias="forecastPlotTrendEnd")
+    forecast_plot_trend: jasp.QmlBool = False
+    forecast_plot_trend_changepoints: jasp.QmlBool = False
+    forecast_plot_trend_range: jasp.QmlBool = False
+    forecast_plot_trend_start: jasp.QmlStr = ""
+    forecast_plot_trend_end: jasp.QmlStr = ""
 
-    seasonality_plots: list[str] = Field(default_factory=list, alias="seasonalityPlots")
-    covariate_plots: list[CovariatePlotItem] = Field(default_factory=list, alias="covariatePlots")
+    seasonality_plots: jasp.QmlVars = Field(default_factory=list)
+    covariate_plots: list[CovariatePlotItem] = Field(default_factory=list)
 
-    mse_plot: bool = Field(default=False, alias="msePlot")
-    rmse_plot: bool = Field(default=False, alias="rmsePlot")
-    mape_plot: bool = Field(default=False, alias="mapePlot")
-    changepoint_plot: bool = Field(default=False, alias="changepointPlot")
-    posterior_plot: bool = Field(default=False, alias="posteriorPlot")
+    mse_plot: jasp.QmlBool = False
+    rmse_plot: jasp.QmlBool = False
+    mape_plot: jasp.QmlBool = False
+    changepoint_plot: jasp.QmlBool = False
+    posterior_plot: jasp.QmlBool = False
 
     # Optional deterministic seed (for reproducible MCMC / prediction intervals)
-    seed: int = 1
+    seed: jasp.QmlInt = 1
 
     # Child control placeholders inside QML rowComponents (for strict jasp-check --check-qml-options)
-    row_prior_sigma: float = Field(default=10.0, alias="priorSigma")
-    row_standardize: bool = Field(default=True, alias="standardize")
-    row_mode: str = Field(default="additive", alias="mode")
-    row_name: str = Field(default="", alias="name")
-    row_period: float = Field(default=1.0, alias="period")
-    row_unit: str = Field(default="secs", alias="unit")
-    row_fourier_order: int = Field(default=7, alias="fourierOrder")
-    row_cov_plot_type: str = Field(default="both", alias="covariatePlotsType")
+    row_prior_sigma: jasp.QmlFloat = Field(default=10.0, alias="priorSigma")
+    row_standardize: jasp.QmlBool = Field(default=True, alias="standardize")
+    row_mode: jasp.QmlStr = Field(default="additive", alias="mode")
+    row_name: jasp.QmlStr = Field(default="", alias="name")
+    row_period: jasp.QmlFloat = Field(default=1.0, alias="period")
+    row_unit: jasp.QmlStr = Field(default="secs", alias="unit")
+    row_fourier_order: jasp.QmlInt = Field(default=7, alias="fourierOrder")
+    row_cov_plot_type: jasp.QmlStr = Field(default="both", alias="covariatePlotsType")
 
-    @model_validator(mode="before")
+    @field_validator("assigned_covariates", "seasonalities", "covariate_plots", mode="before")
     @classmethod
-    def _unwrap_all(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = dict(data)
-        str_fields = (
-            "dependent", "time", "changepoints", "carryingCapacity", "carrying_capacity",
-            "minimum", "historyIndicator", "history_indicator",
-            "historyPlotType", "history_plot_type", "historyPlotStart", "history_plot_start",
-            "historyPlotEnd", "history_plot_end", "growth", "estimation",
-            "predictionType", "prediction_type", "periodicalPredictionUnit", "periodical_prediction_unit",
-            "nonperiodicalPredictionStart", "nonperiodical_prediction_start",
-            "nonperiodicalPredictionEnd", "nonperiodical_prediction_end",
-            "nonperiodicalPredictionUnit", "nonperiodical_prediction_unit",
-            "predictionsDatasetTitle", "predictions_dataset_title",
-            "predictionSavePath", "prediction_save_path",
-            "crossValidationUnit", "cross_validation_unit",
-            "forecastPlotOverallStart", "forecast_plot_overall_start",
-            "forecastPlotOverallEnd", "forecast_plot_overall_end",
-            "forecastPlotTrendStart", "forecast_plot_trend_start",
-            "forecastPlotTrendEnd", "forecast_plot_trend_end",
-        )
-        for k in str_fields:
-            if k in out:
-                out[k] = _coerce_str(out[k])
-
-        for k in ("covariates", "seasonalityPlots", "seasonality_plots"):
-            if k in out:
-                out[k] = _coerce_str_list(out[k])
-
-        bool_fields = (
-            "historyPlot", "history_plot", "historyPlotRange", "history_plot_range",
-            "savePredictions", "save_predictions", "crossValidation", "cross_validation",
-            "performanceMetrics", "performance_metrics",
-            "performanceMetricsMse", "performance_metrics_mse",
-            "performanceMetricsRmse", "performance_metrics_rmse",
-            "performanceMetricsMape", "performance_metrics_mape",
-            "changePointTable", "change_point_table",
-            "forecastPlotOverall", "forecast_plot_overall",
-            "forecastPlotOverallDataPoints", "forecast_plot_overall_data_points",
-            "forecastPlotOverallCarryingCapacity", "forecast_plot_overall_carrying_capacity",
-            "forecastPlotOverallChangepoints", "forecast_plot_overall_changepoints",
-            "forecastPlotOverallSaturatingMinimum", "forecast_plot_overall_saturating_minimum",
-            "forecastPlotOverallRange", "forecast_plot_overall_range",
-            "forecastPlotTrend", "forecast_plot_trend",
-            "forecastPlotTrendChangepoints", "forecast_plot_trend_changepoints",
-            "forecastPlotTrendRange", "forecast_plot_trend_range",
-            "msePlot", "mse_plot", "rmsePlot", "rmse_plot", "mapePlot", "mape_plot",
-            "changepointPlot", "changepoint_plot", "posteriorPlot", "posterior_plot",
-        )
-        for k in bool_fields:
-            if k in out:
-                out[k] = _coerce_bool(out[k])
-
-        for k in (
-            "logisticGrowthCarryingCapacity", "logistic_growth_carrying_capacity",
-            "logisticGrowthSaturatingMin", "logistic_growth_saturating_min",
-            "changepointRange", "changepoint_range",
-            "changepointPriorScale", "changepoint_prior_scale",
-        ):
-            if k in out:
-                out[k] = _coerce_float(out[k])
-
-        for k in (
-            "maxChangepoints", "max_changepoints", "mcmcSamples", "mcmc_samples",
-            "predictionIntervalSamples", "prediction_interval_samples",
-            "periodicalPredictionNumber", "periodical_prediction_number",
-            "crossValidationHorizon", "cross_validation_horizon",
-            "crossValidationPeriod", "cross_validation_period",
-            "crossValidationInitial", "cross_validation_initial",
-            "seed",
-        ):
-            if k in out:
-                out[k] = _coerce_int(out[k])
-
-        for k, dflt in (
-            ("predictionIntervalLevel", 0.80),
-            ("prediction_interval_level", 0.80),
-            ("ciLevel", 0.95),
-            ("ci_level", 0.95),
-        ):
-            if k in out:
-                out[k] = _normalize_ci(out[k], dflt)
-
-        for k in ("assignedCovariates", "assigned_covariates", "seasonalities", "covariatePlots", "covariate_plots"):
-            if k in out:
-                u = _unwrap_qml(out[k])
-                if u is None:
-                    out[k] = []
-                elif isinstance(u, dict):
-                    out[k] = [u]
-                elif isinstance(u, list):
-                    out[k] = u
-                else:
-                    out[k] = []
-        return out
-
-    @field_validator("prediction_interval_level", mode="before")
-    @classmethod
-    def _v_pred_ci(cls, v: Any) -> float:
-        return _normalize_ci(v, 0.80)
-
-    @field_validator("ci_level", mode="before")
-    @classmethod
-    def _v_ci(cls, v: Any) -> float:
-        return _normalize_ci(v, 0.95)
+    def _v_item_list(cls, v: Any) -> list[Any]:
+        if v is None:
+            return []
+        if isinstance(v, dict):
+            return [v]
+        return v if isinstance(v, list) else []
 
 
 # ── Cached Computation Steps (`@jasp.step(cache="auto")`) ────────────────────
@@ -1571,7 +1308,7 @@ def prophet_analysis(data: jasp.Dataset, opts: ProphetOptions) -> jasp.Report:
                     unit=s_cfg.unit,
                     mode=s_cfg.mode,
                 )
-                seas_rep.plot(_safe_slug("seasonality", s_cfg.name, idx_s), s_cfg.name, s_chart)
+                seas_rep.plot(jasp.safe_slug_id("seasonality", s_cfg.name, idx_s), s_cfg.name, s_chart)
             report.section("seasonality_plots", "Seasonality Plots", seas_rep.to_document().nodes)
 
     # ── 8. Covariate Plots ──
@@ -1592,7 +1329,7 @@ def prophet_analysis(data: jasp.Dataset, opts: ProphetOptions) -> jasp.Report:
                     plot_type=cp_item.plot_type,
                     mode=reg_mode_map.get(c_var, "additive"),
                 )
-                cov_rep.plot(_safe_slug("covariate", c_lbl, idx_c), c_lbl, c_chart)
+                cov_rep.plot(jasp.safe_slug_id("covariate", c_lbl, idx_c), c_lbl, c_chart)
             report.section("covariate_plots", "Covariate Plots", cov_rep.to_document().nodes)
 
     # ── 9. Performance Plots (MSE, RMSE, MAPE vs Horizon) ──

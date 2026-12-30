@@ -17,13 +17,10 @@ import altair as alt
 import numpy as np
 import polars as pl
 
+from jasp.time import epoch_to_datetime_utc, format_timestamps_iso_utc
 from jasp_stats import bw_nrd0
 
-from ._prophet_engine import (
-    UNIT_TO_DAYS,
-    epoch_to_datetime_utc,
-    format_timestamps_iso_utc,
-)
+from ._prophet_engine import UNIT_TO_DAYS
 
 # Okabe-Ito colorblind-safe accents (theme-free, readable in both light & dark themes)
 _PRIMARY_BLUE = "#0072B2"

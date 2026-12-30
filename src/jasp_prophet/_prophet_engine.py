@@ -11,22 +11,25 @@ Zero CmdStan, zero `prophet` PyPI, zero `pandas`, and zero R runtime dependencie
 
 from __future__ import annotations
 
-import datetime as dt
 import math
-import re
 from dataclasses import dataclass, field
 from typing import Any, Literal, Sequence
 
 import numpy as np
-import polars as pl
 from scipy import optimize as sp_opt
 from scipy import special as sp_special
 from scipy import stats as sp_stats
 
 import jasp
+from jasp.time import (
+    UNIT_TO_SECONDS,
+    epoch_to_datetime_utc,
+    format_timestamps_display,
+    format_timestamps_iso_utc,
+    parse_single_timestamp,
+    parse_timestamp_series,
+)
 from jasp_stats import r_quantile
-
-_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 
 UNIT_TO_DAYS: dict[str, float] = {
     "secs": 1.0 / 86400.0,
@@ -37,139 +40,18 @@ UNIT_TO_DAYS: dict[str, float] = {
     "years": 365.0,
 }
 
-UNIT_TO_SECONDS: dict[str, float] = {
-    "secs": 1.0,
-    "mins": 60.0,
-    "hours": 3600.0,
-    "days": 86400.0,
-    "weeks": 604800.0,
-}
 
-_ISO_DATETIME_RE = re.compile(
-    r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})"
-    r"(?:[T ](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d+))?)?)?"
-    r"(Z|[+-]\d{2}:?\d{2})?$"
-)
-
-
-# ── Timestamp Parsing, Formatting & Arithmetic ───────────────────────────────
-
-
-def parse_single_timestamp(val: Any) -> float:
-    """Parse a date/datetime value into UTC epoch seconds (float64)."""
-    if val is None:
-        raise ValueError("Missing timestamp value.")
-    if isinstance(val, dt.datetime):
-        v_utc = val.astimezone(dt.timezone.utc) if val.tzinfo else val.replace(tzinfo=dt.timezone.utc)
-        return (v_utc - _EPOCH).total_seconds()
-    if isinstance(val, dt.date):
-        v_utc = dt.datetime(val.year, val.month, val.day, tzinfo=dt.timezone.utc)
-        return (v_utc - _EPOCH).total_seconds()
-    if isinstance(val, (int, float, np.integer, np.floating)):
-        raise ValueError(f"Numeric value '{val}' is not a valid date/datetime string.")
-
-    s = str(val).strip()
-    if not s:
-        raise ValueError("Empty timestamp string.")
-    m = _ISO_DATETIME_RE.match(s)
-    if not m:
-        raise ValueError(f"Unable to parse timestamp '{s}' as YYYY-MM-DD or YYYY-MM-DD HH:MM:SS.")
-
-    year = int(m.group(1))
-    month = int(m.group(2))
-    day = int(m.group(3))
-    hour = int(m.group(4)) if m.group(4) is not None else 0
-    minute = int(m.group(5)) if m.group(5) is not None else 0
-    second = int(m.group(6)) if m.group(6) is not None else 0
-    micro = 0
-    if m.group(7) is not None:
-        frac = (m.group(7) + "000000")[:6]
-        micro = int(frac)
-    zone = m.group(8)
-    tz_offset = dt.timedelta(0)
-    if zone and zone != "Z":
-        zc = zone.replace(":", "")
-        sign = -1 if zc[0] == "-" else 1
-        tz_offset = dt.timedelta(hours=int(zc[1:3]), minutes=int(zc[3:5])) * sign
-
-    try:
-        parsed = dt.datetime(year, month, day, hour, minute, second, micro, tzinfo=dt.timezone.utc)
-    except ValueError as exc:
-        raise ValueError(f"Invalid calendar date/time '{s}': {exc}") from exc
-
-    return ((parsed - tz_offset) - _EPOCH).total_seconds()
-
-
-def parse_timestamp_series(series: pl.Series) -> np.ndarray:
-    """Parse a Polars Series (`Date`, `Datetime`, `Utf8`, `Enum`, `Categorical`) to UTC epoch seconds."""
-    dtype = series.dtype
-    if dtype == pl.Date:
-        if series.null_count() > 0:
-            raise ValueError("Time column contains missing date values.")
-        return series.cast(pl.Int64).to_numpy().astype(np.float64) * 86400.0
-    if isinstance(dtype, pl.Datetime):
-        if series.null_count() > 0:
-            raise ValueError("Time column contains missing datetime values.")
-        tu = getattr(dtype, "time_unit", "us") or "us"
-        div = {"ns": 1e9, "us": 1e6, "ms": 1e3}.get(tu, 1e6)
-        s_utc = series.dt.convert_time_zone("UTC") if getattr(dtype, "time_zone", None) else series
-        return s_utc.cast(pl.Int64).to_numpy().astype(np.float64) / div
-    if dtype.is_numeric():
-        raise ValueError("'Time' must be in a date-like format (e.g., yyyy-mm-dd hh:mm:ss)")
-
-    raw = series.cast(pl.Utf8).to_list()
-    out = np.empty(len(raw), dtype=np.float64)
-    for i, val in enumerate(raw):
-        out[i] = parse_single_timestamp(val)
-    return out
-
-
-def epoch_to_datetime_utc(sec: float) -> dt.datetime:
-    return _EPOCH + dt.timedelta(seconds=float(sec))
-
-
-def format_timestamps_display(epochs: Sequence[float] | np.ndarray) -> list[str]:
-    """Format UTC epoch seconds cleanly as `YYYY-MM-DD` (if all midnight) or `YYYY-MM-DD HH:MM:SS`."""
-    arr = np.asarray(epochs, dtype=np.float64)
-    if arr.size == 0:
-        return []
-    dts = [epoch_to_datetime_utc(float(s)) for s in arr]
-    all_midnight = all(d.hour == 0 and d.minute == 0 and d.second == 0 and d.microsecond == 0 for d in dts)
-    fmt = "%Y-%m-%d" if all_midnight else "%Y-%m-%d %H:%M:%S"
-    return [d.strftime(fmt) for d in dts]
-
-
-def format_timestamps_iso_utc(epochs: Sequence[float] | np.ndarray) -> list[str]:
-    """Format UTC epoch seconds as Vega-Lite v6 ISO-8601 UTC strings."""
-    return [epoch_to_datetime_utc(float(s)).strftime("%Y-%m-%dT%H:%M:%SZ") for s in epochs]
-
-
-def _add_calendar_years(base_dt: dt.datetime, n_years: int) -> dt.datetime:
-    target_year = base_dt.year + n_years
-    try:
-        return base_dt.replace(year=target_year)
-    except ValueError:
-        # Feb 29 -> Feb 28 in non-leap year
-        return base_dt.replace(year=target_year, day=28)
+# ── Timestamp Stepping Helpers (delegating to `jasp.time`) ───────────────────
 
 
 def make_period_steps(start_epoch: float, n_periods: int, unit: str, *, include_start: bool = False) -> np.ndarray:
     """Generate `n_periods` future timestamps starting from `start_epoch` matching R `seq.POSIXt`."""
     if n_periods < 0:
         raise ValueError("Number of periods must be non-negative.")
-    start_idx = 0 if include_start else 1
-    end_idx = n_periods + 1
-    if unit == "years":
-        base_dt = epoch_to_datetime_utc(start_epoch)
-        return np.array(
-            [(_add_calendar_years(base_dt, k) - _EPOCH).total_seconds() for k in range(start_idx, end_idx)],
-            dtype=np.float64,
-        )
-    step = UNIT_TO_SECONDS.get(unit)
-    if step is None:
-        raise ValueError(f"Unsupported time unit '{unit}'.")
-    steps = np.arange(start_idx, end_idx, dtype=np.float64)
-    return start_epoch + steps * step
+    future = jasp.time.make_period_steps(start_epoch, n_periods, unit)
+    if include_start:
+        return np.concatenate([np.array([float(start_epoch)], dtype=np.float64), future])
+    return future
 
 
 def make_range_sequence(start_epoch: float, end_epoch: float, unit: str) -> np.ndarray:
@@ -177,18 +59,13 @@ def make_range_sequence(start_epoch: float, end_epoch: float, unit: str) -> np.n
     if end_epoch < start_epoch:
         raise ValueError("'End' must be on or after 'Start'.")
     if unit == "years":
-        base_dt = epoch_to_datetime_utc(start_epoch)
-        out: list[float] = []
-        k = 0
-        while True:
-            cur = (_add_calendar_years(base_dt, k) - _EPOCH).total_seconds()
-            if cur > end_epoch + 1e-6:
-                break
-            out.append(cur)
-            k += 1
-            if k > 50_000:
-                raise ValueError("Prediction date range exceeds maximum of 50,000 steps.")
-        return np.array(out, dtype=np.float64)
+        start_dt = epoch_to_datetime_utc(start_epoch)
+        end_dt = epoch_to_datetime_utc(end_epoch)
+        est_years = max(0, end_dt.year - start_dt.year + 1)
+        if est_years > 50_000:
+            raise ValueError("Prediction date range exceeds maximum of 50,000 steps.")
+        cand = make_period_steps(start_epoch, est_years, "years", include_start=True)
+        return cand[cand <= end_epoch + 1e-6]
     step = UNIT_TO_SECONDS.get(unit)
     if step is None:
         raise ValueError(f"Unsupported time unit '{unit}'.")
