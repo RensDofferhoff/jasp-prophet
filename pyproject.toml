@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "jasp-prophet"
+version = "0.1.0"
+description = "Prophet time-series forecasting module for NEO JASP (piecewise linear/logistic trend, Fourier seasonalities, covariates, MAP & MCMC estimation, and simulated historical forecasts in pure Python/NumPy/SciPy/Polars)."
+requires-python = ">=3.12"
+dependencies = [
+    "jasp-graphs",
+    "jasp-sdk",
+    "jasp-stats",
+    "numpy>=2.0",
+    "polars>=1.15",
+    "scipy>=1.14",
+]
+
+[project.entry-points."jasp.modules"]
+jasp_prophet = "jasp_prophet:MODULE"
+
+[project.urls]
+Repository = "https://github.com/RensDofferhoff/jasp-prophet"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jasp_prophet"]
