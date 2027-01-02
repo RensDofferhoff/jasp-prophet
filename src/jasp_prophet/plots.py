@@ -30,6 +30,43 @@ _CAP_TEAL = "#009E73"
 _FLOOR_PURPLE = "#CC79A7"
 
 
+def _nice_breaks(lo: float, hi: float, target_n: int = 6) -> list[float]:
+    """Compute clean R-`pretty`-style axis breaks covering `[lo, hi]`."""
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        return [0.0, 1.0]
+    if hi <= lo:
+        pad = abs(lo) * 0.1 if lo != 0.0 else 1.0
+        lo, hi = lo - pad, hi + pad
+    raw_step = (hi - lo) / max(1, target_n)
+    mag = 10.0 ** math.floor(math.log10(raw_step))
+    norm = raw_step / mag
+    if norm <= 1.0:
+        step = 1.0 * mag
+    elif norm <= 2.0:
+        step = 2.0 * mag
+    elif norm <= 5.0:
+        step = 5.0 * mag
+    else:
+        step = 10.0 * mag
+    b_lo = math.floor(lo / step + 1e-12) * step
+    b_hi = math.ceil(hi / step - 1e-12) * step
+    n_steps = max(1, int(round((b_hi - b_lo) / step)))
+    out = [round(b_lo + i * step, 10) for i in range(n_steps + 1)]
+    return [0.0 if abs(v) < 1e-12 else v for v in out]
+
+
+def _uniform_date_format(span_seconds: float) -> str:
+    """Return a clean uniform strftime format for a temporal span (avoids D3 mixed formats)."""
+    span_days = max(0.0, float(span_seconds)) / 86400.0
+    if span_days <= 2.0:
+        return "%H:%M"
+    if span_days <= 180.0:
+        return "%b %d"
+    if span_days <= 730.0:
+        return "%b %Y"
+    return "%Y"
+
+
 def _epoch_to_vl_datetime(epoch: float) -> alt.DateTime:
     d = epoch_to_datetime_utc(epoch)
     return alt.DateTime(
@@ -377,28 +414,58 @@ def build_seasonality_plot(
     unit: str,
     mode: Literal["additive", "multiplicative"] = "additive",
 ) -> alt.LayerChart:
-    """Build single-cycle seasonality curve with uncertainty ribbon."""
+    """Build single-cycle seasonality curve with uncertainty ribbon and non-duplicated weekday ticks."""
     fmt, x_title = _seasonality_axis_spec(period_raw, unit)
+    ep_arr = np.asarray(ds_epochs, dtype=np.float64)
+    val_arr = np.asarray(values, dtype=np.float64)
+    lo_arr = np.asarray(lower, dtype=np.float64)
+    hi_arr = np.asarray(upper, dtype=np.float64)
+
     df_s = pl.DataFrame(
         {
-            "ds": format_timestamps_iso_utc(ds_epochs),
-            "y": np.asarray(values, dtype=np.float64).tolist(),
-            "lo": np.asarray(lower, dtype=np.float64).tolist(),
-            "hi": np.asarray(upper, dtype=np.float64).tolist(),
+            "ds": format_timestamps_iso_utc(ep_arr),
+            "y": val_arr.tolist(),
+            "lo": lo_arr.tolist(),
+            "hi": hi_arr.tolist(),
         }
     )
 
-    x_enc = alt.X("ds:T", title=x_title, axis=alt.Axis(format=fmt))
-    y_axis = alt.Axis(format=".0%") if mode == "multiplicative" else alt.Axis()
+    if fmt == "%a" and ep_arr.size > 0:
+        # Emit exact unique daily weekday ticks (e.g. Mon..Sun for 7-day cycle) in UTC
+        t0 = float(np.min(ep_arr))
+        n_days = max(1, min(7, int(round(float(period_raw) * UNIT_TO_DAYS.get(unit, 1.0)))))
+        tick_vals = [int(round((t0 + k * 86400.0) * 1000.0)) for k in range(n_days)]
+        x_enc = alt.X(
+            "ds:T",
+            title=x_title,
+            scale=alt.Scale(type="utc"),
+            axis=alt.Axis(format=fmt, values=tick_vals),
+        )
+    else:
+        x_enc = alt.X(
+            "ds:T",
+            title=x_title,
+            scale=alt.Scale(type="utc"),
+            axis=alt.Axis(format=fmt),
+        )
+
+    fin_y = np.concatenate([val_arr[np.isfinite(val_arr)], lo_arr[np.isfinite(lo_arr)], hi_arr[np.isfinite(hi_arr)]])
+    y_brks = _nice_breaks(float(np.min(fin_y)), float(np.max(fin_y)), target_n=6) if fin_y.size > 0 else [-1.0, 1.0]
+    y_scale = alt.Scale(domain=[y_brks[0], y_brks[-1]], nice=False)
+    y_axis = (
+        alt.Axis(format=".0%", values=y_brks)
+        if mode == "multiplicative"
+        else alt.Axis(values=y_brks)
+    )
     y_title = f"{dep_label} (%)" if mode == "multiplicative" else dep_label
-    y_enc = alt.Y("y:Q", title=y_title, axis=y_axis, scale=alt.Scale(zero=False))
+    y_enc = alt.Y("y:Q", title=y_title, axis=y_axis, scale=y_scale)
 
     ribbon = (
         alt.Chart(df_s)
         .mark_area(opacity=0.28, color=_PRIMARY_BLUE, clip=True)
         .encode(
             x=x_enc,
-            y=alt.Y("lo:Q", title=y_title, axis=y_axis, scale=alt.Scale(zero=False)),
+            y=alt.Y("lo:Q", title=y_title, axis=y_axis, scale=y_scale),
             y2="hi:Q",
         )
     )
@@ -507,10 +574,20 @@ def build_performance_plot(
     df_pts = pl.DataFrame({"horizon": s_h.tolist(), "val": s_v.tolist()})
     df_mean = pl.DataFrame({"horizon": m_h.tolist(), "val": m_v.tolist()})
 
+    all_y = np.concatenate([s_v[np.isfinite(s_v)], m_v[np.isfinite(m_v)]])
+    y_hi_raw = float(np.max(all_y)) if all_y.size > 0 else 1.0
+    y_lo_raw = min(0.0, float(np.min(all_y))) if all_y.size > 0 else 0.0
+    y_brks = _nice_breaks(y_lo_raw, y_hi_raw * 1.04 if y_hi_raw > 0.0 else 1.0, target_n=6)
+
     x_title = f"Horizon ({unit_label})"
     y_title = f"{metric_label} (%)" if is_percentage else metric_label
-    x_enc = alt.X("horizon:Q", title=x_title)
-    y_enc = alt.Y("val:Q", title=y_title)
+    x_enc = alt.X("horizon:Q", title=x_title, scale=alt.Scale(zero=False, padding=12))
+    y_enc = alt.Y(
+        "val:Q",
+        title=y_title,
+        scale=alt.Scale(domain=[y_brks[0], y_brks[-1]], nice=False),
+        axis=alt.Axis(values=y_brks),
+    )
 
     pts = (
         alt.Chart(df_pts)
@@ -548,26 +625,47 @@ def build_changepoint_plot(
     *,
     time_label: str,
 ) -> alt.LayerChart:
-    """Lollipop plot of rate changes delta_j at each changepoint timestamp."""
+    """Lollipop plot of rate changes delta_j at each changepoint timestamp with padded edges and uniform date ticks."""
+    cp_arr = np.asarray(changepoints_ds, dtype=np.float64)
+    d_arr = np.asarray(deltas, dtype=np.float64)
     df_cp = pl.DataFrame(
         {
-            "ds": format_timestamps_iso_utc(changepoints_ds),
-            "delta": np.asarray(deltas, dtype=np.float64).tolist(),
-            "zero": [0.0] * len(deltas),
+            "ds": format_timestamps_iso_utc(cp_arr),
+            "delta": d_arr.tolist(),
+            "zero": [0.0] * len(d_arr),
         }
     )
 
-    x_enc = alt.X("ds:T", title=time_label)
+    span_s = float(np.max(cp_arr) - np.min(cp_arr)) if cp_arr.size >= 2 else 86400.0
+    date_fmt = _uniform_date_format(span_s)
+    fin_d = d_arr[np.isfinite(d_arr)]
+    y_lo_raw = min(0.0, float(np.min(fin_d))) if fin_d.size > 0 else 0.0
+    y_hi_raw = max(0.0, float(np.max(fin_d))) if fin_d.size > 0 else 0.1
+    y_span = max(y_hi_raw - y_lo_raw, 1e-6)
+    y_brks = _nice_breaks(
+        y_lo_raw - (0.04 * y_span if y_lo_raw < 0.0 else 0.0),
+        y_hi_raw + (0.04 * y_span if y_hi_raw > 0.0 else 0.0),
+        target_n=6,
+    )
+
+    x_enc = alt.X(
+        "ds:T",
+        title=time_label,
+        scale=alt.Scale(type="utc", padding=16),
+        axis=alt.Axis(format=date_fmt, tickCount=6),
+    )
     y_title = "Change in growth rate (δ)"
-    y_enc = alt.Y("delta:Q", title=y_title)
+    y_scale = alt.Scale(domain=[y_brks[0], y_brks[-1]], nice=False)
+    y_axis = alt.Axis(values=y_brks)
+    y_enc = alt.Y("delta:Q", title=y_title, scale=y_scale, axis=y_axis)
 
     zero_rule = alt.Chart(pl.DataFrame({"z": [0.0]})).mark_rule(strokeDash=[4, 4], opacity=0.6, clip=True).encode(
-        y=alt.Y("z:Q", title=y_title)
+        y=alt.Y("z:Q", title=y_title, scale=y_scale, axis=y_axis)
     )
     stems = (
         alt.Chart(df_cp)
         .mark_rule(strokeWidth=1.5, color=_PRIMARY_BLUE, opacity=0.75, clip=True)
-        .encode(x=x_enc, y=alt.Y("zero:Q", title=y_title), y2="delta:Q")
+        .encode(x=x_enc, y=alt.Y("zero:Q", title=y_title, scale=y_scale, axis=y_axis), y2="delta:Q")
     )
     pts = (
         alt.Chart(df_cp)
@@ -576,7 +674,7 @@ def build_changepoint_plot(
             x=x_enc,
             y=y_enc,
             tooltip=[
-                alt.Tooltip("ds:T", title=time_label),
+                alt.Tooltip("ds:T", title=time_label, format=date_fmt),
                 alt.Tooltip("delta:Q", title=y_title, format=".5g"),
             ],
         )

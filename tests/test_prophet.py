@@ -751,3 +751,93 @@ def test_layer3_validation_guards(prophet_test_df: pl.DataFrame, tmp_path: Path)
             "periodicalPredictionUnit": "days",
         }
     ).lower()
+
+
+def test_p1_visual_parity_seasonality_performance_and_changepoints(
+    prophet_test_df: pl.DataFrame, tmp_path: Path
+) -> None:
+    """Regression suite for Prophet P1 plot fixes (unique weekday ticks, padded RMSE ceiling, changepoints)."""
+    res = jasp.testing.run(
+        prophet_analysis,
+        prophet_test_df,
+        {
+            "dependent": "contNormal",
+            "time": "dateDay",
+            "growth": "linear",
+            "estimation": "map",
+            "maxChangepoints": 6,
+            "predictionIntervalSamples": 40,
+            "periodicalPredictionNumber": 7,
+            "periodicalPredictionUnit": "days",
+            "seasonalities": [
+                {
+                    "name": "Weekly",
+                    "period": 7,
+                    "unit": "days",
+                    "priorSigma": 10.0,
+                    "fourierOrder": 3,
+                    "mode": "additive",
+                }
+            ],
+            "seasonalityPlots": ["Weekly"],
+            "crossValidation": True,
+            "crossValidationUnit": "days",
+            "crossValidationHorizon": 7,
+            "crossValidationPeriod": 5,
+            "crossValidationInitial": 30,
+            "rmsePlot": True,
+            "changepointPlot": True,
+            "seed": 1,
+        },
+        tmp_path=tmp_path / "p1_prophet",
+    )
+    assert_valid_document(res.document)
+
+    # 1. Weekly seasonality: exact 7 unique UTC weekday tick values, smooth curve (>= 50 pts), full pretty y-domain
+    s_spec = res.plot("seasonality_0_Weekly").spec
+    line_ly = next(
+        ly for ly in s_spec["layer"]
+        if (ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"]) == "line"
+    )
+    x_enc = line_ly["encoding"]["x"]
+    assert x_enc["scale"]["type"] == "utc"
+    assert x_enc["axis"]["format"] == "%a"
+    tick_vals = x_enc["axis"]["values"]
+    assert len(tick_vals) == 7 and len(set(tick_vals)) == 7
+    line_ds_name = (line_ly.get("data") or s_spec["data"])["name"]
+    line_rows = s_spec["datasets"][line_ds_name]
+    assert len(line_rows) >= 50
+    s_y_field = line_ly["encoding"]["y"]["field"]
+    y_dom = line_ly["encoding"]["y"]["scale"]["domain"]
+    assert y_dom[0] <= min(r[s_y_field] for r in line_rows) + 1e-9
+    assert y_dom[1] >= max(r[s_y_field] for r in line_rows) - 1e-9
+
+    # 2. Performance RMSE plot: y-domain strictly exceeds max cutoff scatter error point & x-scale padded
+    p_spec = res.plot("performance_plot_rmse").spec
+    pt_ly = next(
+        ly for ly in p_spec["layer"]
+        if (ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"]) in ("point", "circle")
+    )
+    pt_ds_name = (pt_ly.get("data") or p_spec["data"])["name"]
+    pt_rows = p_spec["datasets"][pt_ds_name]
+    y_key = pt_ly["encoding"]["y"]["field"]
+    max_err = max(r[y_key] for r in pt_rows)
+    py_dom = pt_ly["encoding"]["y"]["scale"]["domain"]
+    assert py_dom[1] > max_err
+    assert pt_ly["encoding"]["x"]["scale"]["padding"] >= 8
+
+    # 3. Changepoint plot: padded UTC x-axis with uniform date format & tickCount=6, padded y-domain covering [0, deltas]
+    cp_spec = res.plot("changepoint_plot").spec
+    cp_pt = next(
+        ly for ly in cp_spec["layer"]
+        if (ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"]) == "circle"
+    )
+    cp_x = cp_pt["encoding"]["x"]
+    assert cp_x["scale"]["type"] == "utc" and cp_x["scale"]["padding"] >= 12
+    assert cp_x["axis"]["tickCount"] == 6 and cp_x["axis"]["format"] in ("%H:%M", "%b %d", "%b %Y", "%Y")
+    cp_ds_name = (cp_pt.get("data") or cp_spec["data"])["name"]
+    cp_rows = cp_spec["datasets"][cp_ds_name]
+    deltas = [r["delta"] for r in cp_rows]
+    cp_y_dom = cp_pt["encoding"]["y"]["scale"]["domain"]
+    assert cp_y_dom[0] <= min(0.0, min(deltas)) + 1e-9
+    assert cp_y_dom[1] >= max(0.0, max(deltas)) - 1e-9

@@ -547,7 +547,7 @@ def predict_seasonality_step(
         start_ep = parse_single_timestamp("2018-01-01 00:00:00")
 
     n_steps = max(1, int(round(period_raw)))
-    if n_steps <= 4 and unit != "years":
+    if n_steps <= 31 and unit != "years":
         total_sec = float(period_raw) * UNIT_TO_DAYS[unit] * 86400.0
         ds_grid = np.linspace(start_ep, start_ep + total_sec, 65, dtype=np.float64)
     else:
